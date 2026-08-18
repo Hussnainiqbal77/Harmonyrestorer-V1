@@ -1,0 +1,109 @@
+"""HarmonyRestorer v1: FastAPI application."""
+
+import asyncio
+import json
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
+
+from app.config import settings
+from app.exceptions import unhandled_exception_handler
+from app.middleware import RateLimitMiddleware
+from app.routes import router
+from app.services.jobs import job_manager
+
+
+class JSONFormatter(logging.Formatter):
+    """Structured JSON log formatter for production environments."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        """Format a log record as a JSON string."""
+        log_entry = {
+            "timestamp": datetime.now(UTC).isoformat(),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+        }
+        if record.exc_info and record.exc_info[1]:
+            log_entry["exception"] = self.formatException(record.exc_info)
+        return json.dumps(log_entry)
+
+
+def _configure_logging() -> None:
+    """Set up logging based on LOG_FORMAT setting."""
+    handler = logging.StreamHandler()
+    if settings.log_format == "json":
+        handler.setFormatter(JSONFormatter())
+    else:
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+        )
+    logging.root.handlers.clear()
+    logging.root.addHandler(handler)
+    logging.root.setLevel(settings.log_level)
+
+
+_configure_logging()
+logger = logging.getLogger(__name__)
+
+
+async def _cleanup_loop() -> None:
+    """Periodically evict expired jobs and their output files."""
+    while True:
+        await asyncio.sleep(settings.cleanup_interval_seconds)
+        try:
+            job_manager.cleanup_expired()
+        except Exception:
+            logger.exception("Error during job cleanup")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """Application lifespan management."""
+    logger.info("HarmonyRestorer v1 starting up")
+    logger.info("Upload directory: %s", settings.upload_dir)
+    logger.info("Processed directory: %s", settings.processed_dir)
+    logger.info(
+        "Job TTL: %ss, cleanup every %ss",
+        settings.job_ttl_seconds,
+        settings.cleanup_interval_seconds,
+    )
+
+    cleanup_task = asyncio.create_task(_cleanup_loop())
+    yield
+    cleanup_task.cancel()
+
+    logger.info("HarmonyRestorer v1 shutting down")
+
+
+app = FastAPI(
+    title="HarmonyRestorer v1",
+    description="AI-powered audio denoising",
+    version="1.0.0",
+    docs_url="/api/docs" if settings.enable_docs else None,
+    redoc_url="/api/redoc" if settings.enable_docs else None,
+    openapi_url="/api/openapi.json" if settings.enable_docs else None,
+    lifespan=lifespan,
+)
+
+# --- Middleware (outermost runs first) ---
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", "Accept"],
+)
+app.add_middleware(GZipMiddleware, minimum_size=1000)
+app.add_middleware(RateLimitMiddleware)
+
+# --- Exception handlers ---
+app.add_exception_handler(Exception, unhandled_exception_handler)
+
+# --- Routes ---
+app.include_router(router)
